@@ -8,6 +8,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -39,8 +40,16 @@ jobs:
                   applicationId 'com.me.prayer'
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int)
+                  versionName '2.0'
+              }
+              signingConfigs {
+                  debug {
+                      storeFile rootProject.file('app.keystore')
+                      storePassword 'android'
+                      keyAlias 'key'
+                      keyPassword 'android'
+                  }
               }
               compileOptions {
                   encoding 'UTF-8'
@@ -58,7 +67,7 @@ jobs:
               <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
               <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
               <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
-              <application android:label="مواقيت الصلاة" android:supportsRtl="true"
+              <application android:label="مسلم" android:supportsRtl="true"
                   android:theme="@android:style/Theme.Material.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
@@ -142,17 +151,27 @@ jobs:
           import android.content.BroadcastReceiver;
           import android.content.Context;
           import android.content.Intent;
+          import android.media.AudioAttributes;
+          import android.net.Uri;
 
           public class AlarmReceiver extends BroadcastReceiver {
               @Override
               public void onReceive(Context c, Intent intent) {
                   int i = intent.getIntExtra("i", 0);
                   NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
-                  nm.createNotificationChannel(new NotificationChannel("prayer", "تنبيه الصلاة",
-                          NotificationManager.IMPORTANCE_HIGH));
+                  boolean adhan = c.getResources().getIdentifier("adhan", "raw", c.getPackageName()) != 0;
+                  String channel = adhan ? "adhan" : "prayer";
+                  NotificationChannel ch = new NotificationChannel(channel,
+                          adhan ? "الأذان" : "تنبيه الصلاة", NotificationManager.IMPORTANCE_HIGH);
+                  if (adhan) {
+                      ch.setSound(Uri.parse("android.resource://" + c.getPackageName() + "/raw/adhan"),
+                              new AudioAttributes.Builder()
+                                      .setUsage(AudioAttributes.USAGE_NOTIFICATION).build());
+                  }
+                  nm.createNotificationChannel(ch);
                   PendingIntent open = PendingIntent.getActivity(c, 0, new Intent(c, MainActivity.class),
                           PendingIntent.FLAG_IMMUTABLE);
-                  nm.notify(i, new Notification.Builder(c, "prayer")
+                  nm.notify(i, new Notification.Builder(c, channel)
                           .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
                           .setContentTitle("حان الآن موعد صلاة " + Times.NAMES[i])
                           .setContentIntent(open)
@@ -183,8 +202,16 @@ jobs:
 
           import android.Manifest;
           import android.app.Activity;
+          import android.content.Context;
           import android.content.pm.PackageManager;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
           import android.graphics.Color;
+          import android.hardware.GeomagneticField;
+          import android.hardware.Sensor;
+          import android.hardware.SensorEvent;
+          import android.hardware.SensorEventListener;
+          import android.hardware.SensorManager;
           import android.location.Location;
           import android.location.LocationListener;
           import android.location.LocationManager;
@@ -194,6 +221,11 @@ jobs:
           import android.os.Looper;
           import android.view.Gravity;
           import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.FrameLayout;
+          import android.widget.HorizontalScrollView;
+          import android.widget.ImageView;
           import android.widget.LinearLayout;
           import android.widget.ScrollView;
           import android.widget.TextView;
@@ -203,15 +235,19 @@ jobs:
           import java.util.Date;
           import java.util.Locale;
 
-          public class MainActivity extends Activity {
+          public class MainActivity extends Activity implements SensorEventListener {
               private final Handler handler = new Handler(Looper.getMainLooper());
               private final TextView[] rows = new TextView[6];
-              private TextView countdown, place;
+              private TextView countdown, place, arrow, qiblaInfo;
+              private LinearLayout page;
+              private ScrollView scroll;
+              private SensorManager sensors;
+              private int tab = 0;
 
               private final Runnable tick = new Runnable() {
                   @Override
                   public void run() {
-                      refresh();
+                      if (tab == 0) refresh();
                       handler.postDelayed(this, 1000);
                   }
               };
@@ -219,16 +255,48 @@ jobs:
               @Override
               protected void onCreate(Bundle b) {
                   super.onCreate(b);
-                  LinearLayout box = new LinearLayout(this);
-                  box.setOrientation(LinearLayout.VERTICAL);
-                  box.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
-                  box.setPadding(60, 120, 60, 60);
-                  countdown = text(box, 26);
-                  for (int i = 0; i < 6; i++) rows[i] = text(box, 24);
-                  place = text(box, 14);
-                  ScrollView scroll = new ScrollView(this);
-                  scroll.addView(box);
-                  setContentView(scroll);
+                  sensors = (SensorManager) getSystemService(SENSOR_SERVICE);
+
+                  FrameLayout root = new FrameLayout(this);
+                  root.setBackgroundColor(Color.rgb(8, 40, 34));
+                  Bitmap bg = background();
+                  if (bg != null) {
+                      ImageView image = new ImageView(this);
+                      image.setImageBitmap(bg);
+                      image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                      root.addView(image);
+                      View shade = new View(this);
+                      shade.setBackgroundColor(Color.argb(150, 0, 0, 0));
+                      root.addView(shade);
+                  }
+
+                  LinearLayout all = new LinearLayout(this);
+                  all.setOrientation(LinearLayout.VERTICAL);
+                  all.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+                  all.setFitsSystemWindows(true);
+
+                  LinearLayout bar = new LinearLayout(this);
+                  String[] tabs = {"الصلاة", "القبلة", "أذكار الصباح", "أذكار المساء", "السبحة"};
+                  for (int i = 0; i < tabs.length; i++) {
+                      final int n = i;
+                      Button button = new Button(this);
+                      button.setText(tabs[i]);
+                      button.setOnClickListener(v -> show(n));
+                      bar.addView(button);
+                  }
+                  HorizontalScrollView tabsScroll = new HorizontalScrollView(this);
+                  tabsScroll.addView(bar);
+                  all.addView(tabsScroll);
+
+                  page = new LinearLayout(this);
+                  page.setOrientation(LinearLayout.VERTICAL);
+                  page.setPadding(50, 40, 50, 60);
+                  scroll = new ScrollView(this);
+                  scroll.addView(page);
+                  all.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+                  root.addView(all);
+                  setContentView(root);
+                  show(0);
 
                   ArrayList<String> ask = new ArrayList<>();
                   ask.add(Manifest.permission.ACCESS_COARSE_LOCATION);
@@ -236,13 +304,140 @@ jobs:
                   requestPermissions(ask.toArray(new String[0]), 1);
               }
 
-              private TextView text(LinearLayout box, int size) {
+              private Bitmap background() {
+                  int id = getResources().getIdentifier("background", "drawable", getPackageName());
+                  if (id == 0) return null;
+                  BitmapFactory.Options o = new BitmapFactory.Options();
+                  o.inJustDecodeBounds = true;
+                  BitmapFactory.decodeResource(getResources(), id, o);
+                  int sample = 1;
+                  while (Math.max(o.outWidth, o.outHeight) / sample > 2400) sample *= 2;
+                  o.inJustDecodeBounds = false;
+                  o.inSampleSize = sample;
+                  return BitmapFactory.decodeResource(getResources(), id, o);
+              }
+
+              private TextView text(String value, int size) {
                   TextView v = new TextView(this);
+                  v.setText(value);
                   v.setTextSize(size);
+                  v.setTextColor(Color.WHITE);
                   v.setGravity(Gravity.CENTER);
-                  v.setPadding(0, 28, 0, 28);
-                  box.addView(v);
+                  v.setPadding(0, 24, 0, 24);
+                  page.addView(v);
                   return v;
+              }
+
+              private void show(int n) {
+                  tab = n;
+                  page.removeAllViews();
+                  scroll.scrollTo(0, 0);
+                  if (n == 0) {
+                      countdown = text("", 26);
+                      for (int i = 0; i < 6; i++) rows[i] = text("", 24);
+                      place = text("", 14);
+                      refresh();
+                  } else if (n == 1) {
+                      qibla();
+                  } else if (n == 2) {
+                      adhkar(true);
+                  } else if (n == 3) {
+                      adhkar(false);
+                  } else {
+                      sebha();
+                  }
+              }
+
+              private void qibla() {
+                  text("اتجاه القبلة", 26);
+                  arrow = text("⬆", 140);
+                  qiblaInfo = text("حط الموبايل مسطح، ولف لحد ما السهم يشاور لفوق", 18);
+                  if (sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR) == null) {
+                      arrow.setText("—");
+                      qiblaInfo.setText("الموبايل ده مفيهوش حساس بوصلة.\nالقبلة على زاوية "
+                              + Math.round(qiblaBearing()) + " درجة من الشمال");
+                  }
+                  text("ابعد عن المعادن والمغناطيس عشان البوصلة تبقى دقيقة", 14);
+              }
+
+              private double qiblaBearing() {
+                  double lat = Math.toRadians(Times.prefs(this).getFloat("lat", 30.0444f));
+                  double lng = Math.toRadians(Times.prefs(this).getFloat("lng", 31.2357f));
+                  double kLat = Math.toRadians(21.4225), kLng = Math.toRadians(39.8262);
+                  double y = Math.sin(kLng - lng);
+                  double x = Math.cos(lat) * Math.tan(kLat) - Math.sin(lat) * Math.cos(kLng - lng);
+                  return (Math.toDegrees(Math.atan2(y, x)) + 360) % 360;
+              }
+
+              @Override
+              public void onSensorChanged(SensorEvent e) {
+                  if (tab != 1) return;
+                  float[] m = new float[9], o = new float[3];
+                  SensorManager.getRotationMatrixFromVector(m, e.values);
+                  SensorManager.getOrientation(m, o);
+                  float declination = new GeomagneticField(Times.prefs(this).getFloat("lat", 30.0444f),
+                          Times.prefs(this).getFloat("lng", 31.2357f), 0, System.currentTimeMillis()).getDeclination();
+                  double heading = Math.toDegrees(o[0]) + declination;
+                  double turn = (qiblaBearing() - heading + 720) % 360;
+                  arrow.setRotation((float) turn);
+                  boolean ok = turn < 5 || turn > 355;
+                  arrow.setTextColor(ok ? Color.rgb(100, 220, 140) : Color.WHITE);
+              }
+
+              @Override
+              public void onAccuracyChanged(Sensor s, int accuracy) {}
+
+              private void adhkar(boolean morning) {
+                  text(morning ? "أذكار الصباح" : "أذكار المساء", 26);
+                  text("دوس على الذكر عشان تعد", 14);
+                  dhikr("آية الكرسي\nاللَّهُ لَا إِلَٰهَ إِلَّا هُوَ الْحَيُّ الْقَيُّومُ ۚ لَا تَأْخُذُهُ سِنَةٌ وَلَا نَوْمٌ ۚ لَهُ مَا فِي السَّمَاوَاتِ وَمَا فِي الْأَرْضِ ۗ مَنْ ذَا الَّذِي يَشْفَعُ عِنْدَهُ إِلَّا بِإِذْنِهِ ۚ يَعْلَمُ مَا بَيْنَ أَيْدِيهِمْ وَمَا خَلْفَهُمْ ۖ وَلَا يُحِيطُونَ بِشَيْءٍ مِنْ عِلْمِهِ إِلَّا بِمَا شَاءَ ۚ وَسِعَ كُرْسِيُّهُ السَّمَاوَاتِ وَالْأَرْضَ ۖ وَلَا يَئُودُهُ حِفْظُهُمَا ۚ وَهُوَ الْعَلِيُّ الْعَظِيمُ", 1);
+                  dhikr("بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ\nقُلْ هُوَ اللَّهُ أَحَدٌ، اللَّهُ الصَّمَدُ، لَمْ يَلِدْ وَلَمْ يُولَدْ، وَلَمْ يَكُنْ لَهُ كُفُوًا أَحَدٌ", 3);
+                  dhikr("بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ\nقُلْ أَعُوذُ بِرَبِّ الْفَلَقِ، مِنْ شَرِّ مَا خَلَقَ، وَمِنْ شَرِّ غَاسِقٍ إِذَا وَقَبَ، وَمِنْ شَرِّ النَّفَّاثَاتِ فِي الْعُقَدِ، وَمِنْ شَرِّ حَاسِدٍ إِذَا حَسَدَ", 3);
+                  dhikr("بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ\nقُلْ أَعُوذُ بِرَبِّ النَّاسِ، مَلِكِ النَّاسِ، إِلَٰهِ النَّاسِ، مِنْ شَرِّ الْوَسْوَاسِ الْخَنَّاسِ، الَّذِي يُوَسْوِسُ فِي صُدُورِ النَّاسِ، مِنَ الْجِنَّةِ وَالنَّاسِ", 3);
+                  if (morning) {
+                      dhikr("أَصْبَحْنَا وَأَصْبَحَ الْمُلْكُ لِلَّهِ، وَالْحَمْدُ لِلَّهِ، لَا إِلَٰهَ إِلَّا اللَّهُ وَحْدَهُ لَا شَرِيكَ لَهُ، لَهُ الْمُلْكُ وَلَهُ الْحَمْدُ وَهُوَ عَلَى كُلِّ شَيْءٍ قَدِيرٌ", 1);
+                      dhikr("اللَّهُمَّ بِكَ أَصْبَحْنَا، وَبِكَ أَمْسَيْنَا، وَبِكَ نَحْيَا، وَبِكَ نَمُوتُ، وَإِلَيْكَ النُّشُورُ", 1);
+                  } else {
+                      dhikr("أَمْسَيْنَا وَأَمْسَى الْمُلْكُ لِلَّهِ، وَالْحَمْدُ لِلَّهِ، لَا إِلَٰهَ إِلَّا اللَّهُ وَحْدَهُ لَا شَرِيكَ لَهُ، لَهُ الْمُلْكُ وَلَهُ الْحَمْدُ وَهُوَ عَلَى كُلِّ شَيْءٍ قَدِيرٌ", 1);
+                      dhikr("اللَّهُمَّ بِكَ أَمْسَيْنَا، وَبِكَ أَصْبَحْنَا، وَبِكَ نَحْيَا، وَبِكَ نَمُوتُ، وَإِلَيْكَ الْمَصِيرُ", 1);
+                      dhikr("أَعُوذُ بِكَلِمَاتِ اللَّهِ التَّامَّاتِ مِنْ شَرِّ مَا خَلَقَ", 3);
+                  }
+                  dhikr("اللَّهُمَّ أَنْتَ رَبِّي لَا إِلَٰهَ إِلَّا أَنْتَ، خَلَقْتَنِي وَأَنَا عَبْدُكَ، وَأَنَا عَلَى عَهْدِكَ وَوَعْدِكَ مَا اسْتَطَعْتُ، أَعُوذُ بِكَ مِنْ شَرِّ مَا صَنَعْتُ، أَبُوءُ لَكَ بِنِعْمَتِكَ عَلَيَّ، وَأَبُوءُ بِذَنْبِي فَاغْفِرْ لِي، فَإِنَّهُ لَا يَغْفِرُ الذُّنُوبَ إِلَّا أَنْتَ", 1);
+                  dhikr("بِسْمِ اللَّهِ الَّذِي لَا يَضُرُّ مَعَ اسْمِهِ شَيْءٌ فِي الْأَرْضِ وَلَا فِي السَّمَاءِ وَهُوَ السَّمِيعُ الْعَلِيمُ", 3);
+                  dhikr("رَضِيتُ بِاللَّهِ رَبًّا، وَبِالْإِسْلَامِ دِينًا، وَبِمُحَمَّدٍ صَلَّى اللَّهُ عَلَيْهِ وَسَلَّمَ نَبِيًّا", 3);
+                  dhikr("سُبْحَانَ اللَّهِ وَبِحَمْدِهِ", 100);
+              }
+
+              private void dhikr(String words, final int times) {
+                  final TextView v = text(words + "\n\n( 0 / " + times + " )", 20);
+                  final int[] count = {0};
+                  v.setOnClickListener(x -> {
+                      if (count[0] < times) count[0]++;
+                      v.setText(words + "\n\n( " + count[0] + " / " + times + " )");
+                      if (count[0] == times) v.setTextColor(Color.rgb(100, 220, 140));
+                  });
+              }
+
+              private void sebha() {
+                  text("السبحة", 26);
+                  final TextView number = text("", 80);
+                  number.setText(String.valueOf(Times.prefs(this).getInt("count", 0)));
+                  Button add = new Button(this);
+                  add.setText("سبّح");
+                  add.setTextSize(30);
+                  add.setOnClickListener(v -> {
+                      int c = Times.prefs(this).getInt("count", 0) + 1;
+                      Times.prefs(this).edit().putInt("count", c).apply();
+                      number.setText(String.valueOf(c));
+                  });
+                  page.addView(add, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 500));
+                  Button reset = new Button(this);
+                  reset.setText("تصفير");
+                  reset.setOnClickListener(v -> {
+                      Times.prefs(this).edit().putInt("count", 0).apply();
+                      number.setText("0");
+                  });
+                  page.addView(reset);
               }
 
               @Override
@@ -251,12 +446,15 @@ jobs:
                   locate();
                   Times.schedule(this);
                   handler.post(tick);
+                  Sensor compass = sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
+                  if (compass != null) sensors.registerListener(this, compass, SensorManager.SENSOR_DELAY_UI);
               }
 
               @Override
               protected void onPause() {
                   super.onPause();
                   handler.removeCallbacks(tick);
+                  sensors.unregisterListener(this);
               }
 
               @Override
@@ -322,6 +520,36 @@ jobs:
           }
           EOF
 
+      - name: Add my files
+        run: |
+          mkdir -p app/src/main/res/drawable-nodpi app/src/main/res/raw
+          pick() { find . -maxdepth 1 -type f -iname "$1" | head -n 1; }
+          for name in icon background; do
+            for ext in png jpg jpeg webp; do
+              f=$(pick "$name*.$ext")
+              if [ -n "$f" ]; then
+                [ "$ext" = jpeg ] && e=jpg || e=$ext
+                cp "$f" "app/src/main/res/drawable-nodpi/$name.$e"
+                break
+              fi
+            done
+          done
+          f=$(pick "*.mp3")
+          if [ -n "$f" ]; then cp "$f" app/src/main/res/raw/adhan.mp3; fi
+          if ls app/src/main/res/drawable-nodpi/icon.* >/dev/null 2>&1; then
+            sed -i 's|<application |<application android:icon="@drawable/icon" |' app/src/main/AndroidManifest.xml
+          fi
+      - name: Keep the same signing key
+        run: |
+          if [ ! -f app.keystore ]; then
+            keytool -genkeypair -keystore app.keystore -storepass android -keypass android \
+              -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Muslim"
+            git config user.name github-actions
+            git config user.email github-actions@github.com
+            git add app.keystore
+            git commit -m "Add signing key"
+            git push
+          fi
       - name: Build
         run: gradle :app:assembleDebug --no-daemon
       - name: Publish APK
@@ -329,4 +557,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk prayer.apk
-          gh release create "v${{ github.run_number }}" prayer.apk --repo "${{ github.repository }}" --title "Prayer Times ${{ github.run_number }}" --notes "APK"
+          gh release create "v${{ github.run_number }}" prayer.apk --repo "${{ github.repository }}" --title "Muslim ${{ github.run_number }}" --notes "APK"
