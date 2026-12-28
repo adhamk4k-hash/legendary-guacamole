@@ -1,0 +1,332 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/me/prayer
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "PrayerTimes"
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.me.prayer'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.me.prayer'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  encoding 'UTF-8'
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies { implementation 'com.batoulapps.adhan:adhan:1.2.1' }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <application android:label="مواقيت الصلاة" android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <receiver android:name=".AlarmReceiver" android:exported="false"/>
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/me/prayer/Times.java <<'EOF'
+          package com.me.prayer;
+
+          import android.app.AlarmManager;
+          import android.app.PendingIntent;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Build;
+          import com.batoulapps.adhan.CalculationMethod;
+          import com.batoulapps.adhan.Coordinates;
+          import com.batoulapps.adhan.PrayerTimes;
+          import com.batoulapps.adhan.data.DateComponents;
+          import java.util.Calendar;
+          import java.util.Date;
+
+          class Times {
+              static final String[] NAMES = {"الفجر", "الشروق", "الظهر", "العصر", "المغرب", "العشاء"};
+
+              static SharedPreferences prefs(Context c) {
+                  return c.getSharedPreferences("p", Context.MODE_PRIVATE);
+              }
+
+              static Date[] forDay(Context c, Calendar day) {
+                  SharedPreferences p = prefs(c);
+                  Coordinates at = new Coordinates(p.getFloat("lat", 30.0444f), p.getFloat("lng", 31.2357f));
+                  PrayerTimes t = new PrayerTimes(at, DateComponents.from(day.getTime()),
+                          CalculationMethod.EGYPTIAN.getParameters());
+                  return new Date[]{t.fajr, t.sunrise, t.dhuhr, t.asr, t.maghrib, t.isha};
+              }
+
+              static void schedule(Context c) {
+                  AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+                  long now = System.currentTimeMillis();
+                  for (int d = 0; d < 7; d++) {
+                      Calendar day = Calendar.getInstance();
+                      day.add(Calendar.DATE, d);
+                      Date[] t = forDay(c, day);
+                      for (int i = 0; i < 6; i++) {
+                          if (i == 1 || t[i].getTime() <= now) continue;
+                          Intent in = new Intent(c, AlarmReceiver.class).putExtra("i", i);
+                          PendingIntent pi = PendingIntent.getBroadcast(c,
+                                  day.get(Calendar.DAY_OF_YEAR) * 10 + i, in,
+                                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                          if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
+                              am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t[i].getTime(), pi);
+                          } else {
+                              am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t[i].getTime(), pi);
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/me/prayer/AlarmReceiver.java <<'EOF'
+          package com.me.prayer;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+
+          public class AlarmReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context c, Intent intent) {
+                  int i = intent.getIntExtra("i", 0);
+                  NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+                  nm.createNotificationChannel(new NotificationChannel("prayer", "تنبيه الصلاة",
+                          NotificationManager.IMPORTANCE_HIGH));
+                  PendingIntent open = PendingIntent.getActivity(c, 0, new Intent(c, MainActivity.class),
+                          PendingIntent.FLAG_IMMUTABLE);
+                  nm.notify(i, new Notification.Builder(c, "prayer")
+                          .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                          .setContentTitle("حان الآن موعد صلاة " + Times.NAMES[i])
+                          .setContentIntent(open)
+                          .setAutoCancel(true)
+                          .build());
+                  Times.schedule(c);
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/me/prayer/BootReceiver.java <<'EOF'
+          package com.me.prayer;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+
+          public class BootReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context c, Intent intent) {
+                  Times.schedule(c);
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/me/prayer/MainActivity.java <<'EOF'
+          package com.me.prayer;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.location.Location;
+          import android.location.LocationListener;
+          import android.location.LocationManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import java.text.SimpleDateFormat;
+          import java.util.ArrayList;
+          import java.util.Calendar;
+          import java.util.Date;
+          import java.util.Locale;
+
+          public class MainActivity extends Activity {
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final TextView[] rows = new TextView[6];
+              private TextView countdown, place;
+
+              private final Runnable tick = new Runnable() {
+                  @Override
+                  public void run() {
+                      refresh();
+                      handler.postDelayed(this, 1000);
+                  }
+              };
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+                  box.setPadding(60, 120, 60, 60);
+                  countdown = text(box, 26);
+                  for (int i = 0; i < 6; i++) rows[i] = text(box, 24);
+                  place = text(box, 14);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(box);
+                  setContentView(scroll);
+
+                  ArrayList<String> ask = new ArrayList<>();
+                  ask.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+                  if (Build.VERSION.SDK_INT >= 33) ask.add(Manifest.permission.POST_NOTIFICATIONS);
+                  requestPermissions(ask.toArray(new String[0]), 1);
+              }
+
+              private TextView text(LinearLayout box, int size) {
+                  TextView v = new TextView(this);
+                  v.setTextSize(size);
+                  v.setGravity(Gravity.CENTER);
+                  v.setPadding(0, 28, 0, 28);
+                  box.addView(v);
+                  return v;
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  locate();
+                  Times.schedule(this);
+                  handler.post(tick);
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  handler.removeCallbacks(tick);
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int code, String[] p, int[] results) {
+                  locate();
+                  Times.schedule(this);
+              }
+
+              private void save(Location l) {
+                  if (l == null) return;
+                  Times.prefs(this).edit()
+                          .putFloat("lat", (float) l.getLatitude())
+                          .putFloat("lng", (float) l.getLongitude())
+                          .apply();
+                  Times.schedule(this);
+              }
+
+              private void locate() {
+                  if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+                          != PackageManager.PERMISSION_GRANTED) return;
+                  LocationManager lm = (LocationManager) getSystemService(LOCATION_SERVICE);
+                  String net = LocationManager.NETWORK_PROVIDER;
+                  if (!lm.getAllProviders().contains(net)) return;
+                  save(lm.getLastKnownLocation(net));
+                  if (lm.isProviderEnabled(net)) {
+                      lm.requestSingleUpdate(net, new LocationListener() {
+                          @Override public void onLocationChanged(Location l) { save(l); }
+                          @Override public void onProviderEnabled(String s) {}
+                          @Override public void onProviderDisabled(String s) {}
+                          @Override public void onStatusChanged(String s, int i, Bundle e) {}
+                      }, Looper.getMainLooper());
+                  }
+              }
+
+              private void refresh() {
+                  long now = System.currentTimeMillis();
+                  Date[] today = Times.forDay(this, Calendar.getInstance());
+                  int next = -1;
+                  for (int i = 0; i < 6; i++) {
+                      if (i != 1 && today[i].getTime() > now) { next = i; break; }
+                  }
+                  long target;
+                  if (next >= 0) {
+                      target = today[next].getTime();
+                  } else {
+                      Calendar tomorrow = Calendar.getInstance();
+                      tomorrow.add(Calendar.DATE, 1);
+                      target = Times.forDay(this, tomorrow)[0].getTime();
+                      next = 0;
+                  }
+                  SimpleDateFormat f = new SimpleDateFormat("h:mm a", new Locale("ar"));
+                  for (int i = 0; i < 6; i++) {
+                      rows[i].setText(Times.NAMES[i] + "     " + f.format(today[i]));
+                      rows[i].setTextColor(i == next ? Color.rgb(100, 220, 140) : Color.WHITE);
+                  }
+                  long s = (target - now) / 1000;
+                  countdown.setText("باقي على " + Times.NAMES[next] + "\n"
+                          + String.format(Locale.US, "%02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60));
+                  place.setText(Times.prefs(this).contains("lat")
+                          ? "حسب موقعك - طريقة الهيئة المصرية"
+                          : "مواقيت القاهرة (الموقع غير متاح)");
+              }
+          }
+          EOF
+
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk prayer.apk
+          gh release create "v${{ github.run_number }}" prayer.apk --repo "${{ github.repository }}" --title "Prayer Times ${{ github.run_number }}" --notes "APK"
